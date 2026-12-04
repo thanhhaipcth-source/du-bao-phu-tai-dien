@@ -13,6 +13,8 @@ Hướng dẫn phương pháp dự báo thống kê - mô hình toán học:
   • Kiểm soát sai số bắt buộc trong dải ± 1,5%.
 """
 
+import hashlib
+import inspect
 import io
 from datetime import datetime
 
@@ -27,8 +29,21 @@ import regression as R
 st.set_page_config(page_title="Dự báo Phụ tải Điện năng", page_icon="⚡", layout="wide")
 
 
+def _phien_ban_kho() -> str:
+    """Băm nội dung data_layer.py làm khoá cache.
+
+    Mục đích: khi triển khai bản mới (data_layer.py thay đổi), khoá cache đổi
+    theo => Streamlit LUÔN tạo đối tượng kết nối mới, KHÔNG dùng lại đối tượng
+    cũ đã cache (lỗi AttributeError 'doc_bien_ngoai' gặp phải khi nâng cấp).
+    """
+    try:
+        return hashlib.md5(inspect.getsource(DL).encode("utf-8")).hexdigest()[:10]
+    except Exception:
+        return "v1"
+
+
 @st.cache_resource(show_spinner="Đang kết nối kho dữ liệu...")
-def _kho():
+def _kho(phien_ban: str):
     try:
         secrets = st.secrets
     except Exception:
@@ -36,7 +51,7 @@ def _kho():
     return DL.lay_backend(secrets)
 
 
-kho, che_do = _kho()
+kho, che_do = _kho(_phien_ban_kho())
 ONLINE = isinstance(kho, DL.SupabaseBackend)
 
 st.title("⚡ NHẬP SỐ LIỆU & DỰ BÁO PHỤ TẢI ĐIỆN NĂNG")
