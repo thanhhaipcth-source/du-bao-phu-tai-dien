@@ -9,3 +9,8 @@ st*.log
 mock_supabase.py
 test_*.py
 dong_goi.py
+ppdb.docx
+ui_*.png
+demo.db
+*.db.bak*
+sql_bo_sung.sql
