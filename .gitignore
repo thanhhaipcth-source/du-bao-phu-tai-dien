@@ -1,0 +1,11 @@
+# Không đưa lên Git
+.streamlit/secrets.toml
+*.db
+*.db-journal
+*.db.bak*
+__pycache__/
+*.pyc
+st*.log
+mock_supabase.py
+test_*.py
+dong_goi.py
