@@ -236,7 +236,9 @@ class SupabaseBackend:
                 "ghi_chu": r.get("ghi_chu", ""), "nguoi_nhap": r.get("nguoi_nhap", ""),
                 "updated_at": _now()})
         try:
+            # on_conflict BẮT BUỘC: PostgREST cần biết cột khóa để ghi đè đúng dòng
             self._req("POST", "so_lieu", json=payload,
+                      params={"on_conflict": "ma_tram,nam,thang"},
                       prefer="resolution=merge-duplicates,return=minimal")
             return True, f"Đã lưu {len(payload)} dòng lên máy chủ.", len(payload)
         except Exception as e:
