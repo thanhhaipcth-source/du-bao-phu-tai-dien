@@ -25,6 +25,7 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "phu_tai.db")
 
 COT_TRAM = ["ma_tram", "ten_tram", "dia_ban", "loai_phu_tai", "ghi_chu"]
 COT_SO_LIEU = ["ma_tram", "nam", "thang", "san_luong_kwh", "p_max_kw", "ghi_chu", "nguoi_nhap"]
+COT_BIEN_NGOAI = ["nam", "thang", "gdp", "so_kh", "nhiet_do", "cdd", "ghi_chu", "nguoi_nhap"]
 
 
 def _now() -> str:
@@ -56,6 +57,12 @@ class SQLiteBackend:
                 san_luong_kwh REAL, p_max_kw REAL, ghi_chu TEXT, nguoi_nhap TEXT,
                 updated_at TEXT, UNIQUE(ma_tram, nam, thang),
                 FOREIGN KEY (ma_tram) REFERENCES tram(ma_tram) ON DELETE CASCADE)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS bien_ngoai(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nam INTEGER NOT NULL, thang INTEGER NOT NULL,
+                gdp REAL, so_kh REAL, nhiet_do REAL, cdd REAL,
+                ghi_chu TEXT, nguoi_nhap TEXT, updated_at TEXT,
+                UNIQUE(nam, thang))""")
         con.close()
 
     def doc_tram(self) -> pd.DataFrame:
@@ -95,6 +102,51 @@ class SQLiteBackend:
             with con:
                 con.execute("DELETE FROM tram WHERE ma_tram=?", (ma,))
             return True, f"Đã xóa trạm '{ma}' và toàn bộ số liệu của trạm."
+        except Exception as e:
+            return False, f"LỖI khi xóa: {e}"
+        finally:
+            con.close()
+
+    # ---------------------------------------------- biến kinh tế - xã hội
+    def doc_bien_ngoai(self) -> pd.DataFrame:
+        con = self._con()
+        try:
+            df = pd.read_sql_query("SELECT * FROM bien_ngoai ORDER BY nam, thang", con)
+        except Exception:
+            df = pd.DataFrame(columns=COT_BIEN_NGOAI)
+        finally:
+            con.close()
+        return df
+
+    def luu_bien_ngoai(self, records):
+        ok_n, loi = 0, []
+        con = self._con()
+        try:
+            with con:
+                for r in records:
+                    try:
+                        con.execute("""INSERT INTO bien_ngoai(nam,thang,gdp,so_kh,nhiet_do,cdd,
+                            ghi_chu,nguoi_nhap,updated_at) VALUES(?,?,?,?,?,?,?,?,?)
+                            ON CONFLICT(nam,thang) DO UPDATE SET
+                              gdp=excluded.gdp, so_kh=excluded.so_kh, nhiet_do=excluded.nhiet_do,
+                              cdd=excluded.cdd, ghi_chu=excluded.ghi_chu,
+                              nguoi_nhap=excluded.nguoi_nhap, updated_at=excluded.updated_at""",
+                                    (int(r["nam"]), int(r["thang"]), r.get("gdp"), r.get("so_kh"),
+                                     r.get("nhiet_do"), r.get("cdd"), r.get("ghi_chu", ""),
+                                     r.get("nguoi_nhap", ""), _now()))
+                        ok_n += 1
+                    except Exception as e:
+                        loi.append(f"{r.get('thang')}/{r.get('nam')}: {e}")
+        finally:
+            con.close()
+        return _thong_bao(ok_n, loi, len(records))
+
+    def xoa_bien_ngoai(self, nam, thang):
+        con = self._con()
+        try:
+            with con:
+                con.execute("DELETE FROM bien_ngoai WHERE nam=? AND thang=?", (int(nam), int(thang)))
+            return True, f"Đã xóa biến KT-XH kỳ {thang}/{nam}."
         except Exception as e:
             return False, f"LỖI khi xóa: {e}"
         finally:
@@ -206,6 +258,37 @@ class SupabaseBackend:
         try:
             self._req("DELETE", "tram", params={"ma_tram": f"eq.{ma}"})
             return True, f"Đã xóa trạm '{ma}' và số liệu liên quan."
+        except Exception as e:
+            return False, f"LỖI khi xóa: {e}"
+
+    # ---------------------------------------------- biến kinh tế - xã hội
+    def doc_bien_ngoai(self) -> pd.DataFrame:
+        try:
+            rows = self._req("GET", "bien_ngoai", params={"select": "*", "order": "nam,thang"})
+            return pd.DataFrame(rows) if rows else pd.DataFrame(columns=COT_BIEN_NGOAI)
+        except Exception:
+            return pd.DataFrame(columns=COT_BIEN_NGOAI)
+
+    def luu_bien_ngoai(self, records):
+        if not records:
+            return False, "Không có dòng nào để lưu.", 0
+        payload = [{"nam": int(r["nam"]), "thang": int(r["thang"]),
+                    "gdp": r.get("gdp"), "so_kh": r.get("so_kh"),
+                    "nhiet_do": r.get("nhiet_do"), "cdd": r.get("cdd"),
+                    "ghi_chu": r.get("ghi_chu", ""), "nguoi_nhap": r.get("nguoi_nhap", ""),
+                    "updated_at": _now()} for r in records]
+        try:
+            self._req("POST", "bien_ngoai", json=payload,
+                      params={"on_conflict": "nam,thang"},
+                      prefer="resolution=merge-duplicates,return=minimal")
+            return True, f"Đã lưu {len(payload)} kỳ biến KT-XH lên máy chủ.", len(payload)
+        except Exception as e:
+            return False, f"LỖI khi lưu biến KT-XH: {e}", 0
+
+    def xoa_bien_ngoai(self, nam, thang):
+        try:
+            self._req("DELETE", "bien_ngoai", params={"nam": f"eq.{int(nam)}", "thang": f"eq.{int(thang)}"})
+            return True, f"Đã xóa biến KT-XH kỳ {thang}/{nam}."
         except Exception as e:
             return False, f"LỖI khi xóa: {e}"
 
