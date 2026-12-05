@@ -64,6 +64,7 @@ with st.sidebar:
     sl_df = kho.doc_so_lieu()
     tt_df = kho.doc_thoi_tiet()
     loai_df = kho.doc_loai_pt()
+    ms_df = kho.doc_muc_song()
     st.metric("Số trạm", len(tram_df))
     st.metric("Số dòng số liệu", len(sl_df))
     st.metric("Số kỳ thời tiết", len(tt_df))
@@ -242,10 +243,26 @@ with t4:
         bien = c[1].multiselect("Biến thời tiết đưa vào mô hình", list(H.BIEN_THOI_TIET.keys()),
                                 default=H.BIEN_MAC_DINH, format_func=lambda k: H.BIEN_THOI_TIET[k], key="ml_bien")
 
+        # ---- MỨC SỐNG: điều chỉnh độ nhạy nhiệt độ cho TBA công cộng phục vụ sinh hoạt
+        hs_ms = H.he_so_muc_song(tram_df, ms_df,
+                                 ma_tram=(loc if pham_vi == "Một trạm" else None),
+                                 loai_loai=(loc if pham_vi == "Từng loại phụ tải" else None),
+                                 sl_df=sl_df)
+        dung_ms = st.checkbox(
+            f"🌡️ Điều chỉnh biến nhiệt độ theo MỨC SỐNG (hệ số bình quân đang chọn: ×{hs_ms['he_so']})",
+            value=False, key="ml_dung_ms",
+            help="Mức sống cao (nhiều điều hòa) → nhạy với nắng nóng hơn. "
+                 "Bật để biến nhiệt độ được nhân với hệ số mức sống bình quân của phạm vi đang mô hình hóa.")
+
         y_thang = H.y_theo_thang(
             sl_df, ma_tram=(loc if pham_vi == "Một trạm" else None),
             loai_loai=(loc if pham_vi == "Từng loại phụ tải" else None), tram_df=tram_df)
-        hop = H.ghep_du_lieu(y_thang, tt_df, bien) if bien else pd.DataFrame()
+        tt_dung = tt_df.copy()
+        if dung_ms and "t_tb" in bien and not tt_dung.empty:
+            for cot in ("t_tb", "tt_t_tb", "db_t_tb"):
+                if cot in tt_dung.columns:
+                    tt_dung[cot] = pd.to_numeric(tt_dung[cot], errors="coerce") * hs_ms["he_so"]
+        hop = H.ghep_du_lieu(y_thang, tt_dung, bien) if bien else pd.DataFrame()
 
         k = st.columns(4)
         k[0].metric("Số kỳ huấn luyện", len(hop))
@@ -284,6 +301,26 @@ with t4:
                          width="stretch", hide_index=True)
             st.caption("✔ = yếu tố có ý nghĩa thống kê (P < 0,05) — dấu dương: làm tăng phụ tải, "
                        "dấu âm: làm giảm phụ tải (ví dụ mưa làm nhà máy đá/gỗ keo nghỉ việc).")
+            if dung_ms and "t_tb" in bien:
+                st.info(f"🌡️ Đang áp **hệ số mức sống ×{hs_ms['he_so']}** cho biến nhiệt độ "
+                        f"({hs_ms['so_tram']} trạm trong phạm vi). Hệ số càng lớn: khu vực có mức sống "
+                        f"càng cao → càng nhạy với nắng nóng.")
+
+            with st.expander("📐 ĐO ĐỘ NHẠY NHIỆT THỰC TẾ CỦA TỪNG MỨC SỐNG (để hiệu chỉnh danh mục)"):
+                st.caption("Máy đo độ dốc β nhiệt của từng nhóm mức sống từ số liệu quá khứ. "
+                           "So sánh cột **β nhiệt đo được** với **Hệ số danh mục** để phát hiện "
+                           "danh mục cần sửa (cột Đề xuất).")
+                if st.button("📐 ĐO NGAY"):
+                    dfn = H.do_nhay_nhiet_theo_muc_song(sl_df, tram_df, tt_df, ms_df)
+                    st.session_state["do_nhay"] = dfn
+                if st.session_state.get("do_nhay") is not None:
+                    dfn = st.session_state["do_nhay"]
+                    if dfn.empty:
+                        st.warning("Chưa đủ dữ liệu. Cần ít nhất 2 mức sống có trạm và ≥ 3 kỳ số liệu.")
+                    else:
+                        st.dataframe(dfn, width="stretch", hide_index=True)
+                        st.caption("→ Nếu 'Đề xuất' khác xa 'Hệ số danh mục', vào tab 7️⃣ sửa lại "
+                                   "hệ số mức sống cho đúng thực tế.")
 
             with st.expander("📉 Lịch sử tự học (theo dõi sai số giảm dần)"):
                 ls = kho.doc_lich_su_mo_hinh()
@@ -299,6 +336,11 @@ with t4:
             nm, th = W.thang_tiep_theo(datetime.now().year, datetime.now().month)
             row_tt = tt_df[(tt_df.nam == nm) & (tt_df.thang == th)]
             tt_n1 = {}
+            row_tt = row_tt.copy()
+            if dung_ms and "t_tb" in bien and not row_tt.empty:
+                for cot in ("t_tb", "tt_t_tb", "db_t_tb"):
+                    if cot in row_tt.columns:
+                        row_tt[cot] = pd.to_numeric(row_tt[cot], errors="coerce") * hs_ms["he_so"]
             if not row_tt.empty:
                 r0 = row_tt.iloc[0]
                 for bb in bien:
@@ -411,17 +453,24 @@ with t6:
 with t7:
     st.subheader("Danh mục trạm biến áp & Loại phụ tải")
     st.markdown("**A. Nhập danh mục trạm từ Excel** (nhanh, dùng cho hàng trăm trạm)")
+    ten_ms_map = dict(zip(ms_df.ma_ms, ms_df.ten_ms)) if not ms_df.empty else {}
     mau_t = pd.DataFrame({
-        "ma_tram": ["T01", "T02"], "ten_tram": ["TBA Thị trấn 1", "TBA Luận Thành"],
-        "dia_ban": ["Thị trấn Thường Xuân", "Xã Luận Thành"],
-        "loai_phu_tai": ["Sinh hoạt", "Sản xuất gỗ, cây keo"],
-        "muc_song": ["Cao", "Trung bình"], "ghi_chu": ["", ""]})
-    if "muc_song" not in tram_df.columns:
-        pass
+        "ma_tram": ["T01", "T02", "T03"], "ten_tram": ["TBA Thị trấn 1", "TBA Luận Thành", "TBA Xuân Lễ"],
+        "dia_ban": ["Thị trấn Thường Xuân", "Xã Luận Thành", "Xã Xuân Lễ"],
+        "loai_phu_tai": ["Sinh hoạt", "Sản xuất gỗ, cây keo", "Sản xuất đá"],
+        "ma_muc_song": ["Cao", "TB", "Thap"], "ghi_chu": ["", "", ""]})
+    huong_dan = pd.DataFrame({
+        "CỘT": ["ma_tram", "ten_tram", "dia_ban", "loai_phu_tai", "ma_muc_song", "ghi_chu"],
+        "BẮT BUỘC": ["Có", "Có", "Không", "Không", "Không", "Không"],
+        "GHI CHÚ": ["Mã trạm, không trùng", "Tên trạm", "Xã/thị trấn",
+                    "Phải khớp tên trong sheet LoaiPhuTai",
+                    "Chọn mã trong sheet MucSong (áp dụng cho TBA công cộng phục vụ sinh hoạt)", ""]})
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as w:
         mau_t.to_excel(w, index=False, sheet_name="DanhMucTram")
+        huong_dan.to_excel(w, index=False, sheet_name="HuongDan")
         loai_df.to_excel(w, index=False, sheet_name="LoaiPhuTai")
+        ms_df.to_excel(w, index=False, sheet_name="MucSong")
     st.download_button("⬇️ Tải file mẫu danh mục trạm", buf.getvalue(), "mau_danh_muc_tram.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     up = st.file_uploader("Chọn file danh mục trạm (.xlsx)", type=["xlsx", "xls"], key="up_tram")
@@ -440,7 +489,8 @@ with t7:
                         o, msg = kho.them_tram(str(r["ma_tram"]).strip(), str(r["ten_tram"]).strip(),
                                                str(r.get("dia_ban", "") or ""),
                                                str(r.get("loai_phu_tai", "") or ""),
-                                               str(r.get("ghi_chu", "") or ""))
+                                               str(r.get("ghi_chu", "") or ""),
+                                               str(r.get("ma_muc_song", r.get("muc_song", "")) or ""))
                         okn += 1 if o else 0
                         if not o: loi.append(f"dòng {i+2}: {msg}")
                     st.success(f"✅ Đã lưu {okn}/{len(xl)} trạm.") if okn else st.error("❌ Không lưu được.")
@@ -457,10 +507,14 @@ with t7:
         ten = c[1].text_input("Tên trạm *")
         db = c[2].text_input("Địa bàn (xã/thị trấn)")
         lp = c[3].selectbox("Loại phụ tải", loai_df.ten_loai.tolist())
-        gc = st.text_input("Ghi chú")
+        c2 = st.columns([2, 2])
+        ms_chon = c2[0].selectbox("Mức sống (dùng cho TBA công cộng phục vụ sinh hoạt)",
+                                  [""] + ms_df.ma_ms.tolist(), key="f_ms",
+                                  format_func=lambda m: "(không áp dụng)" if m == "" else ten_ms_map.get(m, m))
+        gc = c2[1].text_input("Ghi chú")
         gui = st.form_submit_button("💾 LƯU TRẠM", type="primary")
     if gui:
-        tb(*kho.them_tram(ma, ten, db, lp, gc))
+        tb(*kho.them_tram(ma, ten, db, lp, gc, ms_chon))
         st.cache_resource.clear()
 
     if not tram_df.empty:
@@ -494,6 +548,32 @@ with t7:
     lx = cxx[0].selectbox("Chọn loại cần xóa", loai_df.ma_loai, key="x_loai")
     if cxx[1].button("🗑️ XÓA LOẠI"):
         tb(*kho.xoa_loai_pt(lx)); st.cache_resource.clear(); st.rerun()
+
+    st.divider()
+    st.markdown("**D. Quản lý MỨC SỐNG (điều chỉnh hệ số nhạy nhiệt độ)**")
+    st.caption("Áp dụng cho **trạm biến áp công cộng phục vụ sinh hoạt**. "
+               "Hệ số nhiệt độ: **1,30** = khu vực mức sống cao (nhiều điều hòa, nắng nóng làm điện tăng mạnh); "
+               "**0,60** = khu vực khó khăn (chủ yếu quạt, tăng ít). "
+               "Dùng công cụ 📐 ở tab 4️⃣ để đo hệ số thực tế rồi chỉnh lại cho đúng.")
+    with st.form("f_ms", clear_on_submit=False):
+        c = st.columns([1, 3, 1, 1])
+        mma = c[0].text_input("Mã mức sống *", placeholder="Cao")
+        mten = c[1].text_input("Tên mức sống *", placeholder="Cao (đô thị, thị trấn)")
+        mhs = c[2].number_input("Hệ số nhiệt độ", 0.1, 3.0, 1.0, 0.05)
+        mtt = c[3].number_input("Thứ tự", 1, 99, 50)
+        gui3 = st.form_submit_button("💾 LƯU MỨC SỐNG", type="primary")
+    if gui3:
+        if not mma or not mten:
+            st.error("❌ Cần nhập Mã và Tên mức sống.")
+        else:
+            tb(*kho.luu_muc_song([{"ma_ms": mma.strip(), "ten_ms": mten.strip(),
+                                   "he_so_nhiet": mhs, "thu_tu": int(mtt)}])[:2])
+            st.cache_resource.clear()
+    st.dataframe(ms_df, width="stretch", hide_index=True)
+    cxx2 = st.columns([3, 1])
+    mx = cxx2[0].selectbox("Chọn mức sống cần xóa", ms_df.ma_ms, key="x_ms")
+    if cxx2[1].button("🗑️ XÓA MỨC SỐNG"):
+        tb(*kho.xoa_muc_song(mx)); st.cache_resource.clear(); st.rerun()
 
 # ══════════════════════════════════════════════════ 8
 with t8:

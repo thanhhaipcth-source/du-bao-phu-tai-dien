@@ -30,6 +30,17 @@ COT_THOI_TIET = ["nam", "thang", "db_t_max", "db_t_min", "db_t_tb", "db_gio_nang
                  "db_luong_mua", "db_gio_mua", "tt_t_max", "tt_t_min", "tt_t_tb",
                  "tt_gio_nang", "tt_luong_mua", "tt_gio_mua", "nguon", "ghi_chu", "nguoi_nhap"]
 COT_LOAI_PT = ["ma_loai", "ten_loai", "he_so_nhiet", "he_so_mua", "thu_tu", "ghi_chu"]
+COT_MUC_SONG = ["ma_ms", "ten_ms", "he_so_nhiet", "thu_tu", "ghi_chu"]
+
+# Mức sống của địa bàn TBA công cộng phục vụ sinh hoạt.
+# he_so_nhiet: hệ số nhân độ nhạy với nhiệt độ (mức sống càng cao -> càng nhiều điều hòa -&gt; càng nhạy)
+MUC_SONG_MAC_DINH = [
+    ("Cao",     "Cao (đô thị, thị trấn)",              1.30, 1),
+    ("Kha",     "Khá (nông thôn gần đường, chợ)",       1.15, 2),
+    ("TB",      "Trung bình",                           1.00, 3),
+    ("Thap",    "Thấp (vùng sâu, xa)",                  0.80, 4),
+    ("RatThap", "Rất thấp (đặc biệt khó khăn)",         0.60, 5),
+]
 
 # Loại phụ tải mặc định (có thể thêm/sửa trong chương trình)
 LOAI_PT_MAC_DINH = [
@@ -67,7 +78,11 @@ class SQLiteBackend:
         with con:
             con.execute("""CREATE TABLE IF NOT EXISTS tram(
                 ma_tram TEXT PRIMARY KEY, ten_tram TEXT NOT NULL, dia_ban TEXT,
-                loai_phu_tai TEXT, ghi_chu TEXT, updated_at TEXT)""")
+                loai_phu_tai TEXT, ghi_chu TEXT, muc_song TEXT, updated_at TEXT)""")
+            # CSDL cũ đã tạo bảng tram trước đây -> bổ sung cột muc_song
+            _ct = [r[1] for r in con.execute("PRAGMA table_info(tram)").fetchall()]
+            if "muc_song" not in _ct:
+                con.execute("ALTER TABLE tram ADD COLUMN muc_song TEXT")
             con.execute("""CREATE TABLE IF NOT EXISTS so_lieu(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ma_tram TEXT NOT NULL,
                 nam INTEGER NOT NULL, thang INTEGER NOT NULL,
@@ -93,6 +108,10 @@ class SQLiteBackend:
                 ma_loai TEXT PRIMARY KEY, ten_loai TEXT NOT NULL,
                 he_so_nhiet REAL DEFAULT 0.5, he_so_mua REAL DEFAULT 0.3,
                 thu_tu INTEGER DEFAULT 99, ghi_chu TEXT, updated_at TEXT)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS muc_song(
+                ma_ms TEXT PRIMARY KEY, ten_ms TEXT NOT NULL,
+                he_so_nhiet REAL DEFAULT 1.0, thu_tu INTEGER DEFAULT 99,
+                ghi_chu TEXT, updated_at TEXT)""")
             con.execute("""CREATE TABLE IF NOT EXISTS lich_su_mo_hinh(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, ngay TEXT, n_ky INTEGER,
                 bien TEXT, r2 REAL, mape REAL, beta TEXT, ghi_chu TEXT)""")
@@ -108,7 +127,7 @@ class SQLiteBackend:
             con.close()
         return df
 
-    def them_tram(self, ma, ten, dia_ban="", loai="", ghi_chu=""):
+    def them_tram(self, ma, ten, dia_ban="", loai="", ghi_chu="", muc_song=""):
         ma, ten = (ma or "").strip(), (ten or "").strip()
         if not ma:
             return False, "Chưa nhập Mã trạm."
@@ -117,12 +136,12 @@ class SQLiteBackend:
         con = self._con()
         try:
             with con:
-                con.execute("""INSERT INTO tram(ma_tram,ten_tram,dia_ban,loai_phu_tai,ghi_chu,updated_at)
-                    VALUES(?,?,?,?,?,?) ON CONFLICT(ma_tram) DO UPDATE SET
+                con.execute("""INSERT INTO tram(ma_tram,ten_tram,dia_ban,loai_phu_tai,ghi_chu,muc_song,updated_at)
+                    VALUES(?,?,?,?,?,?,?) ON CONFLICT(ma_tram) DO UPDATE SET
                     ten_tram=excluded.ten_tram, dia_ban=excluded.dia_ban,
                     loai_phu_tai=excluded.loai_phu_tai, ghi_chu=excluded.ghi_chu,
-                    updated_at=excluded.updated_at""",
-                            (ma, ten, dia_ban, loai, ghi_chu, _now()))
+                    muc_song=excluded.muc_song, updated_at=excluded.updated_at""",
+                            (ma, ten, dia_ban, loai, ghi_chu, muc_song, _now()))
             return True, f"Đã lưu trạm '{ma} - {ten}'."
         except Exception as e:
             return False, f"LỖI khi lưu trạm: {e}"
@@ -182,6 +201,56 @@ class SQLiteBackend:
             return True, f"Đã xóa biến KT-XH kỳ {thang}/{nam}."
         except Exception as e:
             return False, f"LỖI khi xóa: {e}"
+        finally:
+            con.close()
+
+    # ---------------------------------------------- mức sống (danh mục mở)
+    def _nap_ms_mac_dinh(self, con):
+        with con:
+            for m, t, n, o in MUC_SONG_MAC_DINH:
+                con.execute("""INSERT OR IGNORE INTO muc_song(ma_ms,ten_ms,he_so_nhiet,thu_tu,
+                    ghi_chu,updated_at) VALUES(?,?,?,?,?,?)""", (m, t, n, o, "", _now()))
+
+    def doc_muc_song(self) -> pd.DataFrame:
+        con = self._con()
+        try:
+            self._nap_ms_mac_dinh(con)
+            return pd.read_sql_query("SELECT * FROM muc_song ORDER BY thu_tu, ten_ms", con)
+        except Exception:
+            return pd.DataFrame([{"ma_ms": m, "ten_ms": t, "he_so_nhiet": n, "thu_tu": o, "ghi_chu": ""}
+                                 for m, t, n, o in MUC_SONG_MAC_DINH])
+        finally:
+            con.close()
+
+    def luu_muc_song(self, records):
+        ok_n, loi = 0, []
+        con = self._con()
+        try:
+            self._nap_ms_mac_dinh(con)
+            with con:
+                for r in records:
+                    con.execute("""INSERT INTO muc_song(ma_ms,ten_ms,he_so_nhiet,thu_tu,ghi_chu,updated_at)
+                        VALUES(?,?,?,?,?,?) ON CONFLICT(ma_ms) DO UPDATE SET
+                        ten_ms=excluded.ten_ms, he_so_nhiet=excluded.he_so_nhiet,
+                        thu_tu=excluded.thu_tu, ghi_chu=excluded.ghi_chu,
+                        updated_at=excluded.updated_at""",
+                        (str(r["ma_ms"]).strip(), r["ten_ms"], r.get("he_so_nhiet", 1.0),
+                         int(r.get("thu_tu", 99)), r.get("ghi_chu", ""), _now()))
+                    ok_n += 1
+        except Exception as e:
+            loi.append(str(e))
+        finally:
+            con.close()
+        return _thong_bao(ok_n, loi, len(records))
+
+    def xoa_muc_song(self, ma):
+        con = self._con()
+        try:
+            with con:
+                con.execute("DELETE FROM muc_song WHERE ma_ms=?", (ma,))
+            return True, f"Đã xóa mức sống '{ma}'."
+        except Exception as e:
+            return False, f"LỖI: {e}"
         finally:
             con.close()
 
@@ -383,7 +452,7 @@ class SupabaseBackend:
         except Exception:
             return pd.DataFrame(columns=COT_TRAM)
 
-    def them_tram(self, ma, ten, dia_ban="", loai="", ghi_chu=""):
+    def them_tram(self, ma, ten, dia_ban="", loai="", ghi_chu="", muc_song=""):
         ma, ten = (ma or "").strip(), (ten or "").strip()
         if not ma:
             return False, "Chưa nhập Mã trạm."
@@ -392,7 +461,8 @@ class SupabaseBackend:
         try:
             self._req("POST", "tram", json=[{
                 "ma_tram": ma, "ten_tram": ten, "dia_ban": dia_ban,
-                "loai_phu_tai": loai, "ghi_chu": ghi_chu, "updated_at": _now()}],
+                "loai_phu_tai": loai, "ghi_chu": ghi_chu, "muc_song": muc_song,
+                "updated_at": _now()}],
                 prefer="resolution=merge-duplicates,return=minimal")
             return True, f"Đã lưu trạm '{ma} - {ten}' lên máy chủ."
         except Exception as e:
@@ -435,6 +505,39 @@ class SupabaseBackend:
             return True, f"Đã xóa biến KT-XH kỳ {thang}/{nam}."
         except Exception as e:
             return False, f"LỖI khi xóa: {e}"
+
+    # ---------------------------------------------- mức sống (danh mục mở)
+    def doc_muc_song(self) -> pd.DataFrame:
+        try:
+            rows = self._req("GET", "muc_song", params={"select": "*", "order": "thu_tu,ten_ms"})
+            if not rows:
+                self.luu_muc_song([{"ma_ms": m, "ten_ms": t, "he_so_nhiet": n, "thu_tu": o}
+                                   for m, t, n, o in MUC_SONG_MAC_DINH])
+                rows = self._req("GET", "muc_song", params={"select": "*", "order": "thu_tu"})
+            return pd.DataFrame(rows) if rows else pd.DataFrame(columns=COT_MUC_SONG)
+        except Exception:
+            return pd.DataFrame([{"ma_ms": m, "ten_ms": t, "he_so_nhiet": n, "thu_tu": o, "ghi_chu": ""}
+                                 for m, t, n, o in MUC_SONG_MAC_DINH])
+
+    def luu_muc_song(self, records):
+        if not records:
+            return False, "Không có dòng nào.", 0
+        payload = [{"ma_ms": str(r["ma_ms"]).strip(), "ten_ms": r["ten_ms"],
+                    "he_so_nhiet": r.get("he_so_nhiet", 1.0), "thu_tu": int(r.get("thu_tu", 99)),
+                    "ghi_chu": r.get("ghi_chu", ""), "updated_at": _now()} for r in records]
+        try:
+            self._req("POST", "muc_song", json=payload, params={"on_conflict": "ma_ms"},
+                      prefer="resolution=merge-duplicates,return=minimal")
+            return True, f"Đã lưu {len(payload)} mức sống.", len(payload)
+        except Exception as e:
+            return False, f"LỖI khi lưu mức sống: {e}", 0
+
+    def xoa_muc_song(self, ma):
+        try:
+            self._req("DELETE", "muc_song", params={"ma_ms": f"eq.{ma}"})
+            return True, f"Đã xóa mức sống '{ma}'."
+        except Exception as e:
+            return False, f"LỖI: {e}"
 
     # ---------------------------------------------- thời tiết
     def doc_thoi_tiet(self) -> pd.DataFrame:

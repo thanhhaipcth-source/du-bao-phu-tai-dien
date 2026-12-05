@@ -101,3 +101,29 @@ grant all privileges on thoi_tiet, loai_phu_tai, lich_su_mo_hinh to service_role
 grant all privileges on all sequences in schema public to service_role, anon, authenticated;
 
 create index if not exists idx_thoi_tiet_ky on thoi_tiet(nam, thang);
+
+-- =====================================================================
+-- BỔ SUNG v3: MỨC SỐNG — điều chỉnh hệ số nhạy nhiệt độ cho TBA sinh hoạt
+-- =====================================================================
+create table if not exists muc_song (
+  ma_ms      text primary key,
+  ten_ms     text not null,
+  he_so_nhiet numeric default 1.0,
+  thu_tu      int default 99,
+  ghi_chu     text,
+  updated_at  timestamptz default now()
+);
+
+-- bổ sung cột mức sống cho bảng trạm (an toàn, chỉ thêm nếu chưa có)
+alter table tram add column if not exists muc_song text;
+
+insert into muc_song(ma_ms,ten_ms,he_so_nhiet,thu_tu,ghi_chu) values
+ ('Cao','Cao (đô thị, thị trấn)',1.30,1,'Nhiều điều hòa, nhạy nhất với nắng nóng'),
+ ('Kha','Khá (nông thôn gần đường, chợ)',1.15,2,''),
+ ('TB','Trung bình',1.00,3,'Mức chuẩn để so sánh'),
+ ('Thap','Thấp (vùng sâu, xa)',0.80,4,'Chủ yếu quạt, ít nhạy nhiệt'),
+ ('RatThap','Rất thấp (đặc biệt khó khăn)',0.60,5,'Ít thiết bị làm mát')
+on conflict (ma_ms) do nothing;
+
+grant all privileges on muc_song to service_role, anon, authenticated;
+grant all privileges on all sequences in schema public to service_role, anon, authenticated;

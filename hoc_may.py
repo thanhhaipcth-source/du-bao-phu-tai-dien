@@ -160,3 +160,122 @@ def luu_lich_su(kho, m: dict, ghi_chu: str = ""):
             ghi_chu)
     except Exception as e:
         return False, f"Không lưu được lịch sử: {e}"
+
+
+# ══════════════════════════════════════════════════════════════════
+# MỨC SỐNG — điều chỉnh độ nhạy nhiệt độ cho TBA công cộng phục vụ sinh hoạt
+# ══════════════════════════════════════════════════════════════════
+def he_so_muc_song(tram_df: pd.DataFrame, ms_df: pd.DataFrame,
+                   ma_tram: str = None, loai_loai: list = None,
+                   sl_df: pd.DataFrame = None) -> dict:
+    """Hệ số mức sống bình quân (đã gia quyền theo sản lượng) cho phạm vi mô hình.
+
+    Gia quyền theo sản lượng: trạm nào chiếm sản lượng lớn thì ảnh hưởng nhiều hơn.
+    Nếu chưa có số liệu thì gia quyền theo số trạm.
+    """
+    if tram_df is None or tram_df.empty or ms_df is None or ms_df.empty:
+        return {"he_so": 1.0, "so_tram": 0, "chi_tiet": {}}
+    d = tram_df.copy()
+    if ma_tram:
+        d = d[d.ma_tram == ma_tram]
+    elif loai_loai:
+        d = d[d.loai_phu_tai.isin(loai_loai)]
+    if d.empty:
+        return {"he_so": 1.0, "so_tram": 0, "chi_tiet": {}}
+    b = dict(zip(ms_df.ma_ms, ms_df.he_so_nhiet))
+    d["he_so_nhiet"] = d.get("muc_song", "").map(b).fillna(1.0) if "muc_song" in d.columns else 1.0
+
+    trong_so = None
+    if sl_df is not None and not sl_df.empty:
+        tb = (sl_df.dropna(subset=["san_luong_kwh"]).groupby("ma_tram")["san_luong_kwh"]
+              .mean().to_dict())
+        trong_so = d.ma_tram.map(tb)
+        if trong_so.isna().all():
+            trong_so = None
+    if trong_so is None:
+        trong_so = pd.Series([1.0] * len(d), index=d.index)
+    trong_so = pd.to_numeric(trong_so, errors="coerce").fillna(0.0)
+    if trong_so.sum() <= 0:
+        trong_so = pd.Series([1.0] * len(d), index=d.index)
+
+    hs = float((d["he_so_nhiet"].astype(float) * trong_so).sum() / trong_so.sum())
+    chi_tiet = {r.ma_tram: {"muc_song": getattr(r, "muc_song", "") or "(chưa gán)",
+                            "ten_tram": r.ten_tram, "he_so": float(r.he_so_nhiet)}
+                for r in d.itertuples()}
+    return {"he_so": round(hs, 4), "so_tram": int(len(d)), "chi_tiet": chi_tiet}
+
+
+def do_nhay_nhiet_theo_muc_song(sl_df: pd.DataFrame, tram_df: pd.DataFrame,
+                                tt_df: pd.DataFrame, ms_df: pd.DataFrame,
+                                chi_tieu: str = "san_luong_kwh") -> pd.DataFrame:
+    """ĐO ĐỘ NHẠY NHIỆT THỰC TẾ của từng nhóm MỨC SỐNG từ dữ liệu quá khứ.
+
+    Với mỗi mức sống: gộp sản lượng các trạm cùng mức sống theo tháng,
+    hồi quy Y theo nhiệt độ trung bình và số giờ mưa -> lấy độ dốc β_nhiet.
+    Dùng để HIỆU CHỈNH LẠI danh mục mức sống cho sát thực tế.
+    """
+    if sl_df.empty or tt_df.empty or tram_df.empty or ms_df.empty:
+        return pd.DataFrame()
+    if "muc_song" not in tram_df.columns:
+        return pd.DataFrame()
+    w = tt_df.copy()
+    for b in ["t_max", "t_min", "t_tb", "gio_nang", "luong_mua", "gio_mua"]:
+        ct, cd = f"tt_{b}", f"db_{b}"
+        if ct in w.columns:
+            w[b] = w[ct] if cd not in w.columns else w[ct].fillna(w[cd])
+        elif cd in w.columns:
+            w[b] = w[cd]
+    co = [c for c in ["t_tb", "gio_mua"] if c in w.columns]
+    if not co:
+        return pd.DataFrame()
+    ra = []
+    for r in ms_df.itertuples():
+        co_tram = tram_df[tram_df.muc_song == r.ma_ms].ma_tram.tolist()
+        if not co_tram:
+            ra.append({"Mức sống": r.ten_ms, "Hệ số danh mục": r.he_so_nhiet, "Số trạm": 0,
+                       "Số kỳ": 0, "β nhiệt đo được": None, "MAPE %": None,
+                       "Đề xuất": "chưa gán trạm"})
+            continue
+        d = sl_df[sl_df.ma_tram.isin(co_tram)].dropna(subset=[chi_tieu])
+        y = (d.groupby(["nam", "thang"], as_index=False)[chi_tieu].sum()
+             .rename(columns={chi_tieu: "Y"}))
+        hop = H_ghep(y, w, co)
+        if len(hop) < len(co) + 2:
+            ra.append({"Mức sống": r.ten_ms, "Hệ số danh mục": r.he_so_nhiet, "Số trạm": len(co_tram),
+                       "Số kỳ": len(hop), "β nhiệt đo được": None, "MAPE %": None,
+                       "Đề xuất": "chưa đủ số liệu"})
+            continue
+        try:
+            m = huan_luyen(hop, co)
+            cd = m["coeff_df"]
+            b_nhiet = float(cd[cd["Hệ số"].str.contains("Nhiệt")]["Coefficient"].iloc[0])
+            mape_v = R.mape(m)
+            # đề xuất hệ số tương quan so với nhóm trung bình
+            ra.append({"Mức sống": r.ten_ms, "Hệ số danh mục": r.he_so_nhiet, "Số trạm": len(co_tram),
+                       "Số kỳ": len(hop), "β nhiệt đo được": round(b_nhiet, 2),
+                       "MAPE %": round(mape_v, 2), "Đề xuất": ""})
+        except Exception as e:
+            ra.append({"Mức sống": r.ten_ms, "Hệ số danh mục": r.he_so_nhiet, "Số trạm": len(co_tram),
+                       "Số kỳ": len(hop), "β nhiệt đo được": None, "MAPE %": None,
+                       "Đề xuất": f"lỗi: {e}"})
+    df = pd.DataFrame(ra)
+    # đề xuất hệ số mới = β_nhiet / β_nhiet của nhóm mức sống TB (chuẩn hoá)
+    try:
+        tb = df["β nhiệt đo được"].dropna()
+        if len(tb) >= 2:
+            chuan = float(df.loc[df["Mức sống"].str.contains("Trung bình", na=False),
+                                 "β nhiệt đo được"].dropna().iloc[0]) if \
+                df["Mức sống"].str.contains("Trung bình", na=False).any() else float(tb.mean())
+            if chuan:
+                df["Đề xuất"] = [f"×{v/chuan:.2f} (nếu chuẩn = {chuan:,.0f})"
+                                 if pd.notna(v) and not str(dd).startswith(("chưa", "lỗi"))
+                                 else dd
+                                 for v, dd in zip(df["β nhiệt đo được"], df["Đề xuất"])]
+    except Exception:
+        pass
+    return df
+
+
+def H_ghep(y_thang, thoi_tiet, bien):
+    """Bản nội bộ của ghep_du_lieu (tránh nhầm tên khi gọi trong module)."""
+    return ghep_du_lieu(y_thang, thoi_tiet, bien)
