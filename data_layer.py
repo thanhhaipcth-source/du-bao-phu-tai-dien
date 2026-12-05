@@ -26,6 +26,23 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "phu_tai.db")
 COT_TRAM = ["ma_tram", "ten_tram", "dia_ban", "loai_phu_tai", "ghi_chu"]
 COT_SO_LIEU = ["ma_tram", "nam", "thang", "san_luong_kwh", "p_max_kw", "ghi_chu", "nguoi_nhap"]
 COT_BIEN_NGOAI = ["nam", "thang", "gdp", "so_kh", "nhiet_do", "cdd", "ghi_chu", "nguoi_nhap"]
+COT_THOI_TIET = ["nam", "thang", "db_t_max", "db_t_min", "db_t_tb", "db_gio_nang",
+                 "db_luong_mua", "db_gio_mua", "tt_t_max", "tt_t_min", "tt_t_tb",
+                 "tt_gio_nang", "tt_luong_mua", "tt_gio_mua", "nguon", "ghi_chu", "nguoi_nhap"]
+COT_LOAI_PT = ["ma_loai", "ten_loai", "he_so_nhiet", "he_so_mua", "thu_tu", "ghi_chu"]
+
+# Loại phụ tải mặc định (có thể thêm/sửa trong chương trình)
+LOAI_PT_MAC_DINH = [
+    ("SH",   "Sinh hoạt",                   1.00, 0.00, 1),
+    ("HC",   "Cơ quan hành chính",          0.85, 0.00, 2),
+    ("DM",   "Dệt may, giầy da",            0.60, 0.30, 3),
+    ("GK",   "Sản xuất gỗ, cây keo",        0.20, 0.85, 4),
+    ("DA",   "Sản xuất đá",                 0.20, 0.90, 5),
+    ("CT",   "Công trình xây dựng",         0.20, 0.60, 6),
+    ("NN",   "Nông nghiệp, tưới tiêu",      0.70, -0.20, 7),
+    ("KD",   "Kinh doanh, dịch vụ",         0.90, 0.10, 8),
+    ("Khac", "Ngành nghề khác",             0.50, 0.30, 9),
+]
 
 
 def _now() -> str:
@@ -63,6 +80,22 @@ class SQLiteBackend:
                 gdp REAL, so_kh REAL, nhiet_do REAL, cdd REAL,
                 ghi_chu TEXT, nguoi_nhap TEXT, updated_at TEXT,
                 UNIQUE(nam, thang))""")
+            con.execute("""CREATE TABLE IF NOT EXISTS thoi_tiet(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nam INTEGER NOT NULL, thang INTEGER NOT NULL,
+                db_t_max REAL, db_t_min REAL, db_t_tb REAL, db_gio_nang REAL,
+                db_luong_mua REAL, db_gio_mua REAL,
+                tt_t_max REAL, tt_t_min REAL, tt_t_tb REAL, tt_gio_nang REAL,
+                tt_luong_mua REAL, tt_gio_mua REAL,
+                nguon TEXT, ghi_chu TEXT, nguoi_nhap TEXT, updated_at TEXT,
+                UNIQUE(nam, thang))""")
+            con.execute("""CREATE TABLE IF NOT EXISTS loai_phu_tai(
+                ma_loai TEXT PRIMARY KEY, ten_loai TEXT NOT NULL,
+                he_so_nhiet REAL DEFAULT 0.5, he_so_mua REAL DEFAULT 0.3,
+                thu_tu INTEGER DEFAULT 99, ghi_chu TEXT, updated_at TEXT)""")
+            con.execute("""CREATE TABLE IF NOT EXISTS lich_su_mo_hinh(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ngay TEXT, n_ky INTEGER,
+                bien TEXT, r2 REAL, mape REAL, beta TEXT, ghi_chu TEXT)""")
         con.close()
 
     def doc_tram(self) -> pd.DataFrame:
@@ -149,6 +182,117 @@ class SQLiteBackend:
             return True, f"Đã xóa biến KT-XH kỳ {thang}/{nam}."
         except Exception as e:
             return False, f"LỖI khi xóa: {e}"
+        finally:
+            con.close()
+
+    # ---------------------------------------------- thời tiết
+    def doc_thoi_tiet(self) -> pd.DataFrame:
+        con = self._con()
+        try:
+            df = pd.read_sql_query("SELECT * FROM thoi_tiet ORDER BY nam, thang", con)
+        except Exception:
+            df = pd.DataFrame(columns=COT_THOI_TIET)
+        finally:
+            con.close()
+        return df
+
+    def luu_thoi_tiet(self, records):
+        ok_n, loi = 0, []
+        con = self._con()
+        cols = ["db_t_max","db_t_min","db_t_tb","db_gio_nang","db_luong_mua","db_gio_mua",
+                "tt_t_max","tt_t_min","tt_t_tb","tt_gio_nang","tt_luong_mua","tt_gio_mua",
+                "nguon","ghi_chu","nguoi_nhap"]
+        try:
+            with con:
+                for r in records:
+                    v = [r.get(c) for c in cols]
+                    con.execute(f"""INSERT INTO thoi_tiet(nam,thang,{','.join(cols)},updated_at)
+                        VALUES(?,?,{','.join('?'*len(cols))},?)
+                        ON CONFLICT(nam,thang) DO UPDATE SET """ +
+                        ",".join(f"{c}=excluded.{c}" for c in cols) + ", updated_at=excluded.updated_at",
+                        [int(r["nam"]), int(r["thang"])] + v + [_now()])
+                    ok_n += 1
+        except Exception as e:
+            loi.append(str(e))
+        finally:
+            con.close()
+        return _thong_bao(ok_n, loi, len(records))
+
+    # ---------------------------------------------- loại phụ tải (danh mục mở)
+    def doc_loai_pt(self) -> pd.DataFrame:
+        con = self._con()
+        try:
+            df = pd.read_sql_query("SELECT * FROM loai_phu_tai ORDER BY thu_tu, ten_loai", con)
+            if df.empty:
+                self._nap_loai_mac_dinh(con)
+                df = pd.read_sql_query("SELECT * FROM loai_phu_tai ORDER BY thu_tu, ten_loai", con)
+        except Exception:
+            df = pd.DataFrame([{"ma_loai": m, "ten_loai": t, "he_so_nhiet": n, "he_so_mua": x,
+                                 "thu_tu": o, "ghi_chu": ""} for m, t, n, x, o in LOAI_PT_MAC_DINH])
+        finally:
+            con.close()
+        return df
+
+    def _nap_loai_mac_dinh(self, con):
+        with con:
+            for m, t, n, x, o in LOAI_PT_MAC_DINH:
+                con.execute("""INSERT OR IGNORE INTO loai_phu_tai(ma_loai,ten_loai,he_so_nhiet,
+                    he_so_mua,thu_tu,ghi_chu,updated_at) VALUES(?,?,?,?,?,?,?)""",
+                    (m, t, n, x, o, "", _now()))
+
+    def luu_loai_pt(self, records):
+        self._nap_loai_mac_dinh(self._con())
+        ok_n, loi = 0, []
+        con = self._con()
+        try:
+            with con:
+                for r in records:
+                    con.execute("""INSERT INTO loai_phu_tai(ma_loai,ten_loai,he_so_nhiet,he_so_mua,
+                        thu_tu,ghi_chu,updated_at) VALUES(?,?,?,?,?,?,?)
+                        ON CONFLICT(ma_loai) DO UPDATE SET ten_loai=excluded.ten_loai,
+                        he_so_nhiet=excluded.he_so_nhiet, he_so_mua=excluded.he_so_mua,
+                        thu_tu=excluded.thu_tu, ghi_chu=excluded.ghi_chu,
+                        updated_at=excluded.updated_at""",
+                        (r["ma_loai"], r["ten_loai"], r.get("he_so_nhiet", 0.5),
+                         r.get("he_so_mua", 0.3), int(r.get("thu_tu", 99)),
+                         r.get("ghi_chu", ""), _now()))
+                    ok_n += 1
+        except Exception as e:
+            loi.append(str(e))
+        finally:
+            con.close()
+        return _thong_bao(ok_n, loi, len(records))
+
+    def xoa_loai_pt(self, ma):
+        con = self._con()
+        try:
+            with con:
+                con.execute("DELETE FROM loai_phu_tai WHERE ma_loai=?", (ma,))
+            return True, f"Đã xóa loại phụ tải '{ma}'."
+        except Exception as e:
+            return False, f"LỖI: {e}"
+        finally:
+            con.close()
+
+    # ---------------------------------------------- lịch sử huấn luyện mô hình
+    def them_lich_su_mo_hinh(self, ngay, n_ky, bien, r2, mape, beta_json, ghi_chu=""):
+        con = self._con()
+        try:
+            with con:
+                con.execute("""INSERT INTO lich_su_mo_hinh(ngay,n_ky,bien,r2,mape,beta,ghi_chu)
+                               VALUES(?,?,?,?,?,?,?)""", (ngay, n_ky, bien, r2, mape, beta_json, ghi_chu))
+            return True, "Đã lưu lịch sử huấn luyện."
+        except Exception as e:
+            return False, f"LỖI: {e}"
+        finally:
+            con.close()
+
+    def doc_lich_su_mo_hinh(self) -> pd.DataFrame:
+        con = self._con()
+        try:
+            return pd.read_sql_query("SELECT * FROM lich_su_mo_hinh ORDER BY id DESC LIMIT 200", con)
+        except Exception:
+            return pd.DataFrame(columns=["id", "ngay", "n_ky", "bien", "r2", "mape", "beta", "ghi_chu"])
         finally:
             con.close()
 
@@ -291,6 +435,88 @@ class SupabaseBackend:
             return True, f"Đã xóa biến KT-XH kỳ {thang}/{nam}."
         except Exception as e:
             return False, f"LỖI khi xóa: {e}"
+
+    # ---------------------------------------------- thời tiết
+    def doc_thoi_tiet(self) -> pd.DataFrame:
+        try:
+            rows = self._req("GET", "thoi_tiet", params={"select": "*", "order": "nam,thang"})
+            return pd.DataFrame(rows) if rows else pd.DataFrame(columns=COT_THOI_TIET)
+        except Exception:
+            return pd.DataFrame(columns=COT_THOI_TIET)
+
+    def luu_thoi_tiet(self, records):
+        if not records:
+            return False, "Không có dòng nào.", 0
+        cols = ["db_t_max","db_t_min","db_t_tb","db_gio_nang","db_luong_mua","db_gio_mua",
+                "tt_t_max","tt_t_min","tt_t_tb","tt_gio_nang","tt_luong_mua","tt_gio_mua",
+                "nguon","ghi_chu","nguoi_nhap"]
+        payload = []
+        for r in records:
+            d = {"nam": int(r["nam"]), "thang": int(r["thang"]), "updated_at": _now()}
+            for c in cols:
+                d[c] = r.get(c)
+            payload.append(d)
+        try:
+            self._req("POST", "thoi_tiet", json=payload, params={"on_conflict": "nam,thang"},
+                      prefer="resolution=merge-duplicates,return=minimal")
+            return True, f"Đã lưu {len(payload)} kỳ thời tiết lên máy chủ.", len(payload)
+        except Exception as e:
+            return False, f"LỖI khi lưu thời tiết: {e}", 0
+
+    # ---------------------------------------------- loại phụ tải (danh mục mở)
+    def doc_loai_pt(self) -> pd.DataFrame:
+        try:
+            rows = self._req("GET", "loai_phu_tai", params={"select": "*", "order": "thu_tu,ten_loai"})
+            if not rows:
+                self.luu_loai_pt([{"ma_loai": m, "ten_loai": t, "he_so_nhiet": n, "he_so_mua": x,
+                                   "thu_tu": o} for m, t, n, x, o in LOAI_PT_MAC_DINH])
+                rows = self._req("GET", "loai_phu_tai", params={"select": "*", "order": "thu_tu"})
+            return pd.DataFrame(rows) if rows else pd.DataFrame(columns=COT_LOAI_PT)
+        except Exception:
+            return pd.DataFrame([{"ma_loai": m, "ten_loai": t, "he_so_nhiet": n, "he_so_mua": x,
+                                   "thu_tu": o, "ghi_chu": ""} for m, t, n, x, o in LOAI_PT_MAC_DINH])
+
+    def luu_loai_pt(self, records):
+        if not records:
+            return False, "Không có dòng nào.", 0
+        payload = []
+        for r in records:
+            payload.append({"ma_loai": str(r["ma_loai"]).strip(), "ten_loai": r["ten_loai"],
+                            "he_so_nhiet": r.get("he_so_nhiet", 0.5), "he_so_mua": r.get("he_so_mua", 0.3),
+                            "thu_tu": int(r.get("thu_tu", 99)), "ghi_chu": r.get("ghi_chu", ""),
+                            "updated_at": _now()})
+        try:
+            self._req("POST", "loai_phu_tai", json=payload, params={"on_conflict": "ma_loai"},
+                      prefer="resolution=merge-duplicates,return=minimal")
+            return True, f"Đã lưu {len(payload)} loại phụ tải.", len(payload)
+        except Exception as e:
+            return False, f"LỖI khi lưu loại phụ tải: {e}", 0
+
+    def xoa_loai_pt(self, ma):
+        try:
+            self._req("DELETE", "loai_phu_tai", params={"ma_loai": f"eq.{ma}"})
+            return True, f"Đã xóa loại phụ tải '{ma}'."
+        except Exception as e:
+            return False, f"LỖI: {e}"
+
+    # ---------------------------------------------- lịch sử huấn luyện mô hình
+    def them_lich_su_mo_hinh(self, ngay, n_ky, bien, r2, mape, beta_json, ghi_chu=""):
+        try:
+            self._req("POST", "lich_su_mo_hinh", json=[{
+                "ngay": ngay, "n_ky": n_ky, "bien": bien, "r2": r2, "mape": mape,
+                "beta": beta_json, "ghi_chu": ghi_chu}], prefer="return=minimal")
+            return True, "Đã lưu lịch sử huấn luyện."
+        except Exception as e:
+            return False, f"LỖI: {e}"
+
+    def doc_lich_su_mo_hinh(self) -> pd.DataFrame:
+        try:
+            rows = self._req("GET", "lich_su_mo_hinh",
+                             params={"select": "*", "order": "id.desc", "limit": 200})
+            return pd.DataFrame(rows) if rows else pd.DataFrame(
+                columns=["id", "ngay", "n_ky", "bien", "r2", "mape", "beta", "ghi_chu"])
+        except Exception:
+            return pd.DataFrame(columns=["id", "ngay", "n_ky", "bien", "r2", "mape", "beta", "ghi_chu"])
 
     def doc_so_lieu(self) -> pd.DataFrame:
         try:

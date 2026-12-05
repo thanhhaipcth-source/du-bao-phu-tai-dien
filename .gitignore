@@ -14,3 +14,4 @@ ui_*.png
 demo.db
 *.db.bak*
 sql_bo_sung.sql
+sql_bo_sung_v2.sql

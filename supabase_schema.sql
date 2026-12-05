@@ -58,3 +58,46 @@ grant all privileges on bien_ngoai to service_role, anon, authenticated;
 grant all privileges on all sequences in schema public to service_role, anon, authenticated;
 
 create index if not exists idx_bien_ngoai_ky on bien_ngoai(nam, thang);
+
+-- =====================================================================
+-- BỔ SUNG (bản nâng cấp): thời tiết, loại phụ tải, lịch sử huấn luyện
+-- =====================================================================
+create table if not exists thoi_tiet (
+  id bigserial primary key,
+  nam int not null, thang int not null check (thang between 1 and 12),
+  db_t_max numeric, db_t_min numeric, db_t_tb numeric, db_gio_nang numeric,
+  db_luong_mua numeric, db_gio_mua numeric,
+  tt_t_max numeric, tt_t_min numeric, tt_t_tb numeric, tt_gio_nang numeric,
+  tt_luong_mua numeric, tt_gio_mua numeric,
+  nguon text, ghi_chu text, nguoi_nhap text,
+  updated_at timestamptz default now(),
+  unique (nam, thang)
+);
+
+create table if not exists loai_phu_tai (
+  ma_loai    text primary key,
+  ten_loai   text not null,
+  he_so_nhiet numeric default 0.5,
+  he_so_mua   numeric default 0.3,
+  thu_tu      int default 99,
+  ghi_chu     text,
+  updated_at  timestamptz default now()
+);
+
+create table if not exists lich_su_mo_hinh (
+  id bigserial primary key,
+  ngay text, n_ky int, bien text, r2 numeric, mape numeric, beta text, ghi_chu text
+);
+
+insert into loai_phu_tai(ma_loai,ten_loai,he_so_nhiet,he_so_mua,thu_tu,ghi_chu) values
+ ('SH','Sinh hoạt',1.00,0.00,1,''), ('HC','Cơ quan hành chính',0.85,0.00,2,''),
+ ('DM','Dệt may, giầy da',0.60,0.30,3,''), ('GK','Sản xuất gỗ, cây keo',0.20,0.85,4,''),
+ ('DA','Sản xuất đá',0.20,0.90,5,''), ('CT','Công trình xây dựng',0.20,0.60,6,''),
+ ('NN','Nông nghiệp, tưới tiêu',0.70,-0.20,7,''), ('KD','Kinh doanh, dịch vụ',0.90,0.10,8,''),
+ ('Khac','Ngành nghề khác',0.50,0.30,9,'')
+on conflict (ma_loai) do nothing;
+
+grant all privileges on thoi_tiet, loai_phu_tai, lich_su_mo_hinh to service_role, anon, authenticated;
+grant all privileges on all sequences in schema public to service_role, anon, authenticated;
+
+create index if not exists idx_thoi_tiet_ky on thoi_tiet(nam, thang);
